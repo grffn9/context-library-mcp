@@ -1,0 +1,30 @@
+{
+  "name": "context-library-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that keeps one markdown context file per area of your work and lets any AI tool load and update them.",
+  "type": "module",
+  "main": "server.js",
+  "bin": {
+    "context-library-mcp": "server.js"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "eslint": "9.39.5",
+    "globals": "17.15.0",
+    "prettier": "3.10.2"
+  }
+}
