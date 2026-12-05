@@ -23,10 +23,10 @@ npm test
 ### Claude Code
 
 ```bash
-claude mcp add context-library --scope user -e CONTEXT_GIT_SYNC=true -- node /path/to/context-library-mcp/server.js
+claude mcp add -e CONTEXT_GIT_SYNC=true --scope user context-library node /path/to/context-library-mcp/server.js
 ```
 
-On Windows, use forward slashes in the path, such as `C:/dev/context-library-mcp/server.js`.
+Keep the options before the server name and leave out `--`: `-e` takes several values, and in PowerShell the npm `claude.ps1` shim strips a bare `--`, so `-e` would swallow the command. If you need `--` in PowerShell, call `claude.cmd` instead of `claude`. On Windows, use forward slashes in the path, such as `C:/dev/context-library-mcp/server.js`.
 
 ### GitHub Copilot (VS Code), Claude Desktop, Antigravity
 
