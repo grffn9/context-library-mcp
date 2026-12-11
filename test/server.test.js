@@ -1,7 +1,7 @@
 // Starts the real server over stdio against a temporary contexts folder.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,43 @@ test("contexts are exposed as resources", async () => {
   assert.ok(resources.some((r) => r.uri === "context://job-search"));
   const { contents } = await client.readResource({ uri: "context://job-search" });
   assert.match(contents[0].text, /# Job Search/);
+});
+
+test("sub-contexts are listed under their parent and linked both ways", async () => {
+  await call("update_context", {
+    name: "job-search/acme",
+    create: true,
+    description: "Acme ML role",
+    sections: { Goal: "Get the Acme offer." },
+  });
+
+  const list = (await call("list_contexts")).text;
+  assert.match(list, /\n- job-search \(.*\): ML job hunt\n {2}- job-search\/acme \(.*\): Acme ML role/);
+
+  const parent = (await call("get_context", { name: "job-search" })).text;
+  assert.match(parent, /Sub-contexts of job-search[^\n]*\n\n- job-search\/acme \(.*\): Acme ML role/);
+  assert.doesNotMatch(parent, /Get the Acme offer/);
+
+  const child = (await call("get_context", { name: "job-search/acme" })).text;
+  assert.match(child, /Get the Acme offer/);
+  assert.match(child, /sub-context of job-search/);
+  assert.doesNotMatch(child, /Resume ready/);
+});
+
+test("the sub-context list is never saved into the parent file", async () => {
+  await call("update_context", { name: "job-search", log: "Another entry." });
+  const saved = await readFile(path.join(dir, "job-search.md"), "utf8");
+  assert.match(saved, /Another entry\./);
+  assert.doesNotMatch(saved, /Sub-contexts of|job-search\/acme/);
+});
+
+test("sub-contexts are exposed as resources", async () => {
+  const { resources } = await client.listResources();
+  assert.ok(resources.some((r) => r.uri === "context://job-search/acme"));
+  const { contents } = await client.readResource({ uri: "context://job-search/acme" });
+  assert.match(contents[0].text, /# Acme/);
+  const parent = await client.readResource({ uri: "context://job-search" });
+  assert.match(parent.contents[0].text, /- job-search\/acme /);
 });
 
 test("bad input comes back as a tool error, not a crash", async () => {

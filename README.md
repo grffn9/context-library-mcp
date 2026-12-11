@@ -6,6 +6,7 @@ It's the companion to `prompt-library-mcp`: prompts hold reusable instructions, 
 
 - **Tools:** `list_contexts`, `get_context(name)` and `update_context(name, …)`.
 - **Resources:** each context is also `context://<name>`, so clients that support resources (such as Claude Code's `@` menu) can attach it directly.
+- **Sub-contexts:** a context that outgrows one file can be split into `parent/child` contexts, such as one per client.
 - **Safe updates:** `update_context` replaces only the sections you pass and appends dated log lines, so the model never rewrites a whole file and nothing else gets lost.
 - **Optional git sync:** with `CONTEXT_GIT_SYNC=true`, reads pull first and each update is committed and pushed, so the same contexts follow you across machines.
 
@@ -55,7 +56,7 @@ Keep the repo private: the contexts are personal. Don't put secrets, passwords o
 
 ## Context files
 
-Each context is `<CONTEXTS_DIR>/<name>.md`, where the name is lowercase kebab-case (`job-search`, `cs-4804`). Files whose names don't fit, such as `_template.md` or `README.md`, are ignored.
+Each context is `<CONTEXTS_DIR>/<name>.md`, where the name is lowercase kebab-case (`job-search`, `cs-4804`). Files and folders whose names don't fit, such as `_template.md` or `README.md`, are ignored.
 
 ```markdown
 ---
@@ -84,12 +85,30 @@ updated: 2026-12-05
 
 New contexts start from a built-in template with those sections. To use your own, add `<CONTEXTS_DIR>/_template.md`. Edit the files by hand whenever you like; the server re-reads them on every request.
 
+### Sub-contexts
+
+When one part of an area, such as a client or a project, needs more detail than belongs in the main file, give it its own context named `parent/child`. It's saved in a folder named after the parent:
+
+```
+contexts/
+├── acme-consulting.md            acme-consulting
+└── acme-consulting/
+    └── big-client.md            acme-consulting/big-client
+```
+
+- `list_contexts` shows sub-contexts indented under their parent.
+- `get_context` on the parent returns only the parent's file, followed by a list of its sub-contexts with their descriptions, so a model loads just the ones it needs. On a sub-context, it names the parent.
+- `update_context` with `create: true` and a `parent/child` name makes one. The parent has to exist first.
+
+Sub-contexts can have their own sub-contexts. The parent should keep a line or two on each part and leave the detail to the sub-context, so facts don't end up in two places.
+
 ## Usage
 
 In any connected client:
 
 - _"What contexts do I have?"_ calls `list_contexts`.
 - _"Load my job-search context"_ calls `get_context`.
+- _"Load the Big Client context"_ calls `get_context` with `acme-consulting/big-client`.
 - _"Update my job-search context with what we decided"_ calls `update_context`, for example:
 
 ```json
@@ -100,7 +119,7 @@ In any connected client:
 }
 ```
 
-The `new-context` and `update-context` prompts in `prompt-library-mcp` wrap these into guided flows: an interview to start a context, and an end-of-session pass that proposes changes for you to approve.
+The `new-context` and `update-context` prompts in `prompt-library-mcp` wrap these into guided flows: an interview to start a context or sub-context, and an end-of-session pass that proposes changes (and splitting a context that has grown too large) for you to approve.
 
 ## Development
 

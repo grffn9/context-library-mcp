@@ -1,13 +1,16 @@
 // Context files: one markdown file per area of work, with optional YAML frontmatter
 // (`description`, `updated`) and `## ` sections. Updates replace whole sections or
 // append a dated line to the Log, so a model never has to rewrite the whole file.
+//
+// Contexts nest: "acme/big-client" is a sub-context of "acme", saved as acme/big-client.md
+// next to acme.md. Nesting is only in the names and folders; files don't list their sub-contexts.
 
 import { readdir, readFile, writeFile, mkdir, rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
-export const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const NAME_PART = /^[a-z0-9]+(?:-[a-z0-9]+)*$/; // one folder or file name within a context's name
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 const H2 = /^##[ \t]+(.+?)[ \t]*#*[ \t]*$/;
 const FENCE = /^\s*(```|~~~)/;
@@ -41,10 +44,29 @@ Where things stand right now. Rewrite this section as things change.
 
 export function validateName(name) {
   const n = String(name ?? "").trim();
-  if (!NAME_PATTERN.test(n)) {
-    throw new Error(`Invalid context name "${name}": use lowercase kebab-case, such as job-search.`);
+  if (!n.split("/").every((part) => NAME_PART.test(part))) {
+    throw new Error(
+      `Invalid context name "${name}": use lowercase kebab-case, such as job-search, ` +
+        "or parent/child for a sub-context, such as job-search/acme.",
+    );
   }
   return n;
+}
+
+// "acme/big-client" -> "acme"; null for a top-level context.
+export function parentName(name) {
+  const slash = name.lastIndexOf("/");
+  return slash === -1 ? null : name.slice(0, slash);
+}
+
+// Order by each part of the name, so sub-contexts come right after their parent.
+function compareNames(a, b) {
+  const [as, bs] = [a.split("/"), b.split("/")];
+  for (let i = 0; i < Math.min(as.length, bs.length); i++) {
+    const order = as[i].localeCompare(bs[i]);
+    if (order) return order;
+  }
+  return as.length - bs.length;
 }
 
 export function today(d = new Date()) {
@@ -54,6 +76,8 @@ export function today(d = new Date()) {
 
 export function titleFromName(name) {
   return name
+    .split("/")
+    .at(-1)
     .split("-")
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(" ");
@@ -148,20 +172,29 @@ export class ContextStore {
   }
 
   file(name) {
-    return path.join(this.dir, `${validateName(name)}.md`);
+    return path.join(this.dir, ...`${validateName(name)}.md`.split("/"));
   }
 
-  // Files whose name isn't lowercase kebab-case (_template.md, README.md, drafts) are skipped.
-  async list() {
-    if (!existsSync(this.dir)) return [];
-    const entries = await readdir(this.dir, { withFileTypes: true });
+  // Names of every context in a folder and its subfolders. Files and folders whose name
+  // isn't lowercase kebab-case (_template.md, README.md, drafts) are skipped.
+  async names(dir = this.dir, prefix = "") {
+    if (!existsSync(dir)) return [];
     const out = [];
-    for (const e of entries) {
-      if (!e.isFile() || !e.name.endsWith(".md")) continue;
-      const name = e.name.slice(0, -3);
-      if (!NAME_PATTERN.test(name)) continue;
+    for (const e of await readdir(dir, { withFileTypes: true })) {
+      if (e.isDirectory() && NAME_PART.test(e.name)) {
+        out.push(...(await this.names(path.join(dir, e.name), `${prefix}${e.name}/`)));
+      } else if (e.isFile() && e.name.endsWith(".md") && NAME_PART.test(e.name.slice(0, -3))) {
+        out.push(`${prefix}${e.name.slice(0, -3)}`);
+      }
+    }
+    return out.sort(compareNames);
+  }
+
+  async list() {
+    const out = [];
+    for (const name of await this.names()) {
       try {
-        const { meta } = splitFrontmatter(await readFile(path.join(this.dir, e.name), "utf8"));
+        const { meta } = splitFrontmatter(await readFile(this.file(name), "utf8"));
         out.push({
           name,
           description: meta.description ? String(meta.description) : undefined,
@@ -171,14 +204,26 @@ export class ContextStore {
         out.push({ name, error: `unreadable frontmatter: ${err.message}` });
       }
     }
-    return out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+  }
+
+  // Sub-contexts at any depth below a context.
+  async children(name) {
+    const prefix = `${validateName(name)}/`;
+    return (await this.list()).filter((c) => c.name.startsWith(prefix));
+  }
+
+  // The error for a missing context, naming any sub-context that was probably meant.
+  async notFound(name, otherwise) {
+    const matches = (await this.names()).filter((n) => n.endsWith(`/${validateName(name)}`));
+    return new Error(
+      `No context named "${name}". ${matches.length ? `Did you mean ${matches.join(" or ")}?` : otherwise}`,
+    );
   }
 
   async read(name) {
     const file = this.file(name);
-    if (!existsSync(file)) {
-      throw new Error(`No context named "${name}". Call list_contexts to see the names.`);
-    }
+    if (!existsSync(file)) throw await this.notFound(name, "Call list_contexts to see the names.");
     return readFile(file, "utf8");
   }
 
@@ -192,15 +237,19 @@ export class ContextStore {
     const exists = existsSync(file);
     let raw;
     if (exists) raw = await readFile(file, "utf8");
-    else if (create)
-      raw = `# ${String(title ?? "").trim() || titleFromName(name)}\n\n${await this.template()}`;
-    else throw new Error(`No context named "${name}". Pass create: true to start one.`);
+    else if (create) {
+      const parent = parentName(validateName(name));
+      if (parent && !existsSync(this.file(parent))) {
+        throw new Error(`No context named "${parent}" to put "${name}" under. Create "${parent}" first.`);
+      }
+      raw = `# ${String(title ?? "").trim() || titleFromName(validateName(name))}\n\n${await this.template()}`;
+    } else throw await this.notFound(name, "Pass create: true to start one.");
 
     const next = applyUpdate(raw, changes);
-    await mkdir(this.dir, { recursive: true });
+    await mkdir(path.dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`; // write then rename, so a crash never leaves half a file
     await writeFile(tmp, next, "utf8");
     await rename(tmp, file);
-    return { file, created: !exists, text: next };
+    return { name: validateName(name), file, created: !exists, text: next };
   }
 }
