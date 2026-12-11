@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyUpdate, ContextStore, validateName, splitFrontmatter } from "../src/contexts.js";
@@ -153,6 +153,20 @@ test("list puts sub-contexts right after their parent and skips non-context fold
       ["acme", "acme/big-client", "acme/big-client/website", "acme/zed", "acme-archive"],
     );
   }));
+
+test("a linked folder can't be used to read or write outside the contexts folder", () =>
+  withStore((store, dir) =>
+    withStore(async (_, outside) => {
+      await writeFile(path.join(outside, "secret.md"), "# Secret\n");
+      await store.update("acme", { create: true });
+      await symlink(outside, path.join(dir, "acme"), "junction"); // plain symlink except on Windows
+
+      await assert.rejects(store.read("acme/secret"), /"acme" is a link/);
+      await assert.rejects(store.update("acme/secret", { log: "x" }), /"acme" is a link/);
+      await assert.rejects(store.update("acme/new", { create: true }), /"acme" is a link/);
+      assert.equal(await readFile(path.join(outside, "secret.md"), "utf8"), "# Secret\n");
+    }),
+  ));
 
 test("a sub-context asked for without its parent's name gets its full name suggested", () =>
   withStore(async (store) => {

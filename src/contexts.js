@@ -6,7 +6,7 @@
 // next to acme.md. Nesting is only in the names and folders; files don't list their sub-contexts.
 
 import { readdir, readFile, writeFile, mkdir, rename } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
@@ -172,7 +172,16 @@ export class ContextStore {
   }
 
   file(name) {
-    return path.join(this.dir, ...`${validateName(name)}.md`.split("/"));
+    const parts = validateName(name).split("/");
+    // A linked folder could lead outside the contexts folder, so nothing is read or written through one.
+    let folder = this.dir;
+    for (const part of parts.slice(0, -1)) {
+      folder = path.join(folder, part);
+      if (lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`Can't use context "${name}": the folder "${part}" is a link.`);
+      }
+    }
+    return `${path.join(this.dir, ...parts)}.md`;
   }
 
   // Names of every context in a folder and its subfolders. Files and folders whose name
@@ -190,9 +199,9 @@ export class ContextStore {
     return out.sort(compareNames);
   }
 
-  async list() {
+  async list(names) {
     const out = [];
-    for (const name of await this.names()) {
+    for (const name of names ?? (await this.names())) {
       try {
         const { meta } = splitFrontmatter(await readFile(this.file(name), "utf8"));
         out.push({
@@ -210,7 +219,7 @@ export class ContextStore {
   // Sub-contexts at any depth below a context.
   async children(name) {
     const prefix = `${validateName(name)}/`;
-    return (await this.list()).filter((c) => c.name.startsWith(prefix));
+    return this.list((await this.names()).filter((n) => n.startsWith(prefix)));
   }
 
   // The error for a missing context, naming any sub-context that was probably meant.
