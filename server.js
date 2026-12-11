@@ -15,7 +15,7 @@ import {
   McpError,
   ErrorCode,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ContextStore } from "./src/contexts.js";
+import { ContextStore, parentName } from "./src/contexts.js";
 import { GitSync } from "./src/git.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -32,8 +32,9 @@ const TOOLS = [
     name: "list_contexts",
     description:
       "List the user's saved contexts: one per area of their work or life (a job search, a course, " +
-      "a project), with a one-line description and the date each was last updated. Call this when the " +
-      "user asks to load a context and you don't know its exact name.",
+      "a project), with a one-line description and the date each was last updated. A large area has " +
+      "sub-contexts, indented under it and named parent/child, for parts of it such as one client or " +
+      "project. Call this when the user asks to load a context and you don't know its exact name.",
     inputSchema: { type: "object", properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -42,10 +43,16 @@ const TOOLS = [
     description:
       "Load one of the user's saved contexts by name: its goal, current state, decisions, people and " +
       "links, open questions, next steps and log. Treat it as background the user would otherwise " +
-      "have to retype.",
+      "have to retype. If it has sub-contexts they're listed after it; load one by its full " +
+      "parent/child name when the conversation is about that part.",
     inputSchema: {
       type: "object",
-      properties: { name: { type: "string", description: "Context name (see list_contexts)." } },
+      properties: {
+        name: {
+          type: "string",
+          description: "Context name, such as job-search or job-search/acme (see list_contexts).",
+        },
+      },
       required: ["name"],
     },
     annotations: { readOnlyHint: true },
@@ -53,13 +60,18 @@ const TOOLS = [
   {
     name: "update_context",
     description:
-      "Change one of the user's saved contexts, or create one with create: true. Only the sections " +
+      "Change one of the user's saved contexts, or create one with create: true. Name it parent/child " +
+      "to put it under an existing context, so detail about one part stays out of the parent. Only the sections " +
       "you pass are replaced; everything else, including the log, is kept. Show the user the changes " +
       "you plan to make and get their OK before calling this.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Context name, lowercase kebab-case, such as job-search." },
+        name: {
+          type: "string",
+          description:
+            "Context name, lowercase kebab-case, such as job-search, or job-search/acme for a sub-context.",
+        },
         sections: {
           type: "object",
           additionalProperties: { type: "string" },
@@ -85,17 +97,34 @@ const TOOLS = [
   },
 ];
 
+const contextLine = (c) =>
+  `- ${c.name}${c.updated ? ` (updated ${c.updated})` : ""}` +
+  `${c.description ? `: ${c.description}` : ""}${c.error ? ` [${c.error}]` : ""}`;
+
+// A context's file, followed by a note on the contexts above and below it.
+async function loadContext(name) {
+  const text = await store.read(name);
+  const notes = [];
+  const parent = parentName(name.trim());
+  if (parent) notes.push(`This is a sub-context of ${parent}; load that too for the wider background.`);
+  const children = await store.children(name);
+  if (children.length) {
+    notes.push(
+      `Sub-contexts of ${name.trim()} (load one with get_context when it's relevant):\n\n` +
+        children.map(contextLine).join("\n"),
+    );
+  }
+  if (!notes.length) return text;
+  return `${text.trimEnd()}\n\n---\n\nNot part of the saved file:\n\n${notes.join("\n\n")}\n`;
+}
+
 const withWarning = (text, warning) => (warning ? `${text}\n\nWarning: ${warning}` : text);
 
 async function callTool(name, args = {}) {
   if (name === "list_contexts") {
     const warning = await sync.pull();
     const items = await store.list();
-    const lines = items.map(
-      (c) =>
-        `- ${c.name}${c.updated ? ` (updated ${c.updated})` : ""}` +
-        `${c.description ? `: ${c.description}` : ""}${c.error ? ` [${c.error}]` : ""}`,
-    );
+    const lines = items.map((c) => "  ".repeat(c.name.split("/").length - 1) + contextLine(c));
     return withWarning(
       `Contexts folder: ${CONTEXTS_DIR}\n\n${lines.length ? lines.join("\n") : "No contexts yet."}`,
       warning,
@@ -103,21 +132,23 @@ async function callTool(name, args = {}) {
   }
   if (name === "get_context") {
     const warning = await sync.pull();
-    return withWarning(await store.read(args.name), warning);
+    return withWarning(await loadContext(args.name), warning);
   }
   if (name === "update_context") {
     const pullWarning = await sync.pull({ force: true });
-    const { file, created, text } = await store.update(args.name, {
+    const {
+      name: saved,
+      file,
+      created,
+      text,
+    } = await store.update(args.name, {
       sections: args.sections ?? {},
       log: args.log,
       description: args.description,
       create: Boolean(args.create),
       title: args.title,
     });
-    const pushWarning = await sync.commitAndPush(
-      file,
-      `${created ? "Add" : "Update"} ${path.basename(file, ".md")} context`,
-    );
+    const pushWarning = await sync.commitAndPush(file, `${created ? "Add" : "Update"} ${saved} context`);
     const warning = [pullWarning, pushWarning].filter(Boolean).join("; ");
     return withWarning(`${created ? "Created" : "Updated"} ${file}\n\n${text}`, warning);
   }
@@ -154,7 +185,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
   const { uri } = req.params;
   if (!uri.startsWith(URI_PREFIX)) throw new McpError(ErrorCode.InvalidParams, `Unknown resource: ${uri}`);
   try {
-    const text = await store.read(uri.slice(URI_PREFIX.length));
+    const text = await loadContext(uri.slice(URI_PREFIX.length));
     return { contents: [{ uri, mimeType: "text/markdown", text }] };
   } catch (err) {
     throw new McpError(ErrorCode.InvalidParams, err.message);

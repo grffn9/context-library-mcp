@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyUpdate, ContextStore, validateName, splitFrontmatter } from "../src/contexts.js";
@@ -25,9 +25,10 @@ Applied to 3 places.
 - 2026-01-01: Started.
 `;
 
-test("validateName accepts kebab-case and rejects paths and capitals", () => {
+test("validateName accepts kebab-case paths and rejects anything else", () => {
   assert.equal(validateName("job-search"), "job-search");
-  for (const bad of ["../secrets", "Job", "a/b", "", "-x", "x_y"]) {
+  assert.equal(validateName("acme-consulting/big-client"), "acme-consulting/big-client");
+  for (const bad of ["../secrets", "a/../b", "Job", "a/B", "/a", "a/", "a//b", "a\\b", "", "-x", "x_y"]) {
     assert.throws(() => validateName(bad), /Invalid context name/);
   }
 });
@@ -96,3 +97,82 @@ test("store creates from the template, lists, reads, and skips non-context files
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+async function withStore(fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), "ctx-"));
+  try {
+    await fn(new ContextStore(dir), dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a sub-context is saved in a folder named after its parent, titled from its own name", () =>
+  withStore(async (store, dir) => {
+    await store.update("acme", { create: true });
+    const { name, file } = await store.update("acme/big-client", { create: true, log: "Created." });
+    assert.equal(name, "acme/big-client");
+    assert.equal(file, path.join(dir, "acme", "big-client.md"));
+    assert.match(await readFile(file, "utf8"), /\n# Big Client\n/);
+    assert.equal(await store.read("acme/big-client"), await readFile(file, "utf8"));
+  }));
+
+test("a sub-context needs its parent to exist first", () =>
+  withStore(async (store, dir) => {
+    await assert.rejects(
+      store.update("acme/big-client", { create: true }),
+      /No context named "acme" to put "acme\/big-client" under/,
+    );
+    assert.deepEqual(await store.list(), []);
+
+    // A sub-context added by hand without its parent can still be updated.
+    await mkdir(path.join(dir, "solo"));
+    await writeFile(path.join(dir, "solo", "child.md"), "# Child\n");
+    await store.update("solo/child", { log: "Still works." });
+  }));
+
+test("updating a sub-context leaves its parent unchanged", () =>
+  withStore(async (store) => {
+    await store.update("acme", { create: true, sections: { Goal: "Grow." } });
+    const before = await store.read("acme");
+    await store.update("acme/big-client", { create: true, sections: { Goal: "Ship the site." } });
+    assert.equal(await store.read("acme"), before);
+  }));
+
+test("list puts sub-contexts right after their parent and skips non-context folders", () =>
+  withStore(async (store, dir) => {
+    for (const name of ["acme", "acme-archive", "acme/zed", "acme/big-client", "acme/big-client/website"]) {
+      await store.update(name, { create: true });
+    }
+    for (const folder of ["_drafts", ".hidden", "node_modules"]) {
+      await mkdir(path.join(dir, folder));
+      await writeFile(path.join(dir, folder, "note.md"), "# Note\n");
+    }
+    assert.deepEqual(
+      (await store.list()).map((c) => c.name),
+      ["acme", "acme/big-client", "acme/big-client/website", "acme/zed", "acme-archive"],
+    );
+  }));
+
+test("a linked folder can't be used to read or write outside the contexts folder", () =>
+  withStore((store, dir) =>
+    withStore(async (_, outside) => {
+      await writeFile(path.join(outside, "secret.md"), "# Secret\n");
+      await store.update("acme", { create: true });
+      await symlink(outside, path.join(dir, "acme"), "junction"); // plain symlink except on Windows
+
+      await assert.rejects(store.read("acme/secret"), /"acme" is a link/);
+      await assert.rejects(store.update("acme/secret", { log: "x" }), /"acme" is a link/);
+      await assert.rejects(store.update("acme/new", { create: true }), /"acme" is a link/);
+      assert.equal(await readFile(path.join(outside, "secret.md"), "utf8"), "# Secret\n");
+    }),
+  ));
+
+test("a sub-context asked for without its parent's name gets its full name suggested", () =>
+  withStore(async (store) => {
+    await store.update("acme", { create: true });
+    await store.update("acme/big-client", { create: true });
+    const suggestion = /No context named "big-client"\. Did you mean acme\/big-client\?/;
+    await assert.rejects(store.read("big-client"), suggestion);
+    await assert.rejects(store.update("big-client", { log: "x" }), suggestion);
+  }));
