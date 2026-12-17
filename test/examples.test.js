@@ -26,5 +26,5 @@ test("the example sub-context sits under its parent", async () => {
     (await store.children("seedling")).map((c) => c.name),
     ["seedling/beta-testers"],
   );
-  assert.match(await store.read("seedling"), /## Log\n/);
+  assert.match(await store.read("seedling"), /## Log\r?\n/);
 });
