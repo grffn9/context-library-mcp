@@ -107,3 +107,28 @@ test("bad input comes back as a tool error, not a crash", async () => {
   assert.equal((await call("update_context", { name: "../escape", create: true })).isError, true);
   assert.equal((await call("update_context", { name: "new-one" })).isError, true);
 });
+
+test("a missing contexts folder is explained, then made on the first create", async () => {
+  const missing = path.join(dir, "not-yet");
+  const other = new Client({ name: "test", version: "0.0.0" });
+  await other.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(root, "server.js")],
+      env: { ...process.env, CONTEXTS_DIR: missing, CONTEXT_GIT_SYNC: "" },
+      stderr: "ignore",
+    }),
+  );
+  try {
+    const list = await other.callTool({ name: "list_contexts", arguments: {} });
+    assert.match(list.content[0].text, /the folder doesn't exist/);
+    const created = await other.callTool({
+      name: "update_context",
+      arguments: { name: "first", create: true },
+    });
+    assert.equal(Boolean(created.isError), false);
+    assert.match(await readFile(path.join(missing, "first.md"), "utf8"), /# First/);
+  } finally {
+    await other.close();
+  }
+});

@@ -27,7 +27,7 @@ Applied to 3 places.
 
 test("validateName accepts kebab-case paths and rejects anything else", () => {
   assert.equal(validateName("job-search"), "job-search");
-  assert.equal(validateName("acme-consulting/big-client"), "acme-consulting/big-client");
+  assert.equal(validateName("seedling/beta-testers"), "seedling/beta-testers");
   for (const bad of ["../secrets", "a/../b", "Job", "a/B", "/a", "a/", "a//b", "a\\b", "", "-x", "x_y"]) {
     assert.throws(() => validateName(bad), /Invalid context name/);
   }
