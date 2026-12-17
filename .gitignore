@@ -3,3 +3,6 @@ npm-debug.log*
 .DS_Store
 *.tmp
 .env
+
+# Your real contexts. Keep them in their own private repo, cloned here (see the README).
+/contexts/

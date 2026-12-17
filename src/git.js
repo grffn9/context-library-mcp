@@ -2,6 +2,7 @@
 // Failures never fail a tool call: the file is still saved, and the caller gets a warning.
 
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -32,6 +33,9 @@ export class GitSync {
     if (!this.enabled) return null;
     if (!force && Date.now() - this.lastPull < this.pullIntervalMs) return null;
     this.lastPull = Date.now();
+    if (!existsSync(this.dir)) {
+      return `git sync is on, but ${this.dir} doesn't exist; clone your contexts repo there`;
+    }
     try {
       await this.git("pull", "--ff-only", "--quiet");
       return null;

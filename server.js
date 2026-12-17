@@ -3,6 +3,7 @@
 // Tools: list_contexts, get_context, update_context. Each context is also an MCP resource
 // (context://<name>), so clients that support resources can attach it directly.
 
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -125,8 +126,12 @@ async function callTool(name, args = {}) {
     const warning = await sync.pull();
     const items = await store.list();
     const lines = items.map((c) => "  ".repeat(c.name.split("/").length - 1) + contextLine(c));
+    const empty = existsSync(CONTEXTS_DIR)
+      ? "No contexts yet."
+      : "No contexts yet: the folder doesn't exist. update_context with create: true makes it, " +
+        "or copy the examples from examples/contexts in the context-library-mcp repo.";
     return withWarning(
-      `Contexts folder: ${CONTEXTS_DIR}\n\n${lines.length ? lines.join("\n") : "No contexts yet."}`,
+      `Contexts folder: ${CONTEXTS_DIR}\n\n${lines.length ? lines.join("\n") : empty}`,
       warning,
     );
   }
