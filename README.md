@@ -12,9 +12,9 @@ You probably use more than one AI tool: Claude Code in the terminal, Copilot in 
 
 - **One source of truth.** Decisions made in one tool are there in the next, because they all read the same files.
 - **Plain markdown.** Contexts are ordinary files you can read, edit by hand, diff and back up.
-- **Safe updates.** `update_context` replaces only the sections you pass and appends a dated log line, so a model never rewrites a whole file and nothing else gets lost.
+- **Safe updates.** `update_context` replaces only the sections you pass and, if you give it one, appends a dated log line. The other sections keep their text, so a model never has to rewrite a whole file. Updates from several tools at once take turns.
 - **Sub-contexts.** A context that outgrows one file can be split into `parent/child` contexts, such as one per client or project, and models load only the parts they need.
-- **Optional git sync.** With `CONTEXT_GIT_SYNC=true`, reads pull first and each update is committed and pushed, so the same contexts follow you across machines.
+- **Optional git sync.** With `CONTEXT_GIT_SYNC=true`, loading a context pulls first (at most once a minute) and each update is committed and pushed, so the same contexts follow you across machines.
 
 It's the companion to [prompt-library-mcp](https://github.com/grffn9/prompt-library-mcp): prompts hold reusable instructions, and contexts hold the current state of each area.
 
@@ -43,7 +43,7 @@ npm test
 
 Your contexts are personal, so they don't belong in this repo: `contexts/` is gitignored. The server reads `contexts/` inside this folder unless you set `CONTEXTS_DIR`.
 
-The recommended setup is a **separate private git repo** for your contexts, cloned into `contexts/`. Git commands run inside that folder, so with `CONTEXT_GIT_SYNC=true` every update is committed and pushed to your private repo, never to this one.
+The recommended setup is a **separate private git repo** for your contexts, cloned into `contexts/`. Git commands run inside that folder, so with `CONTEXT_GIT_SYNC=true` every update is committed and pushed to your private repo. If `contexts/` is only a plain folder inside this clone, sync is skipped with a warning, so it never touches this repo.
 
 ```bash
 # Use an existing private contexts repo:
@@ -52,7 +52,9 @@ git clone https://github.com/<you>/contexts.git contexts
 # Or start a new one from the fictional examples (uses the GitHub CLI):
 cp -r examples/contexts contexts        # PowerShell: Copy-Item -Recurse examples/contexts contexts
 cd contexts
-git init -b main && git add . && git commit -m "Start contexts from the examples"
+git init -b main
+git add .
+git commit -m "Start contexts from the examples"
 gh repo create contexts --private --source . --push
 ```
 
@@ -172,7 +174,14 @@ CI runs the tests on Windows, macOS and Linux with Node 20 and 22, plus lint and
 
 ## How it was built
 
-This server was written with AI coding agents, mainly Claude Code. Larger changes, such as sub-contexts, were specified with acceptance criteria and landed as pull requests with tests; known gaps are tracked as GitHub issues.
+This server was written with AI coding agents, mainly Claude Code. Changes come with tests, and CI runs them on every pull request.
+
+Known limits:
+
+- Sections are found by their `## ` headings. The underlined heading style (`---` below the text) isn't recognized, so it counts as part of the section above it.
+- Updates rewrite the frontmatter and use LF line endings, so comments and empty keys in the frontmatter are dropped.
+- Sync only fast-forwards. If two machines both commit before pulling, updates are still saved and committed locally, with a warning, until you merge by hand.
+- A context is passed to the model as plain text, so instructions hidden in one would reach every tool that loads it.
 
 ## License
 
