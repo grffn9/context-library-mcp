@@ -2,7 +2,7 @@
 // Failures never fail a tool call: the file is still saved, and the caller gets a warning.
 
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -12,11 +12,26 @@ const firstLine = (err) =>
     .split(/\r?\n/)[0];
 
 export class GitSync {
-  constructor(dir, { enabled = false, pullIntervalMs = 60_000 } = {}) {
+  constructor(dir, { enabled = false, pullIntervalMs = 60_000, codeRepo = null } = {}) {
     this.dir = dir;
     this.enabled = enabled;
     this.pullIntervalMs = pullIntervalMs;
     this.lastPull = 0;
+    this.codeRepo = codeRepo; // this server's own checkout, which sync must never touch
+  }
+
+  // A warning if git would act on the server's own repo, as it does from a plain folder inside it.
+  async wrongRepo() {
+    if (!this.codeRepo) return null;
+    try {
+      const { stdout } = await this.git("rev-parse", "--show-toplevel");
+      const same = realpathSync.native(stdout.trim()) === realpathSync.native(this.codeRepo);
+      return same
+        ? `git sync skipped: ${this.dir} is not its own git repo, so git would use the server's code repo`
+        : null;
+    } catch {
+      return null; // not a git repo at all: the git command that follows reports it
+    }
   }
 
   git(...args) {
@@ -36,6 +51,8 @@ export class GitSync {
     if (!existsSync(this.dir)) {
       return `git sync is on, but ${this.dir} doesn't exist; clone your contexts repo there`;
     }
+    const wrong = await this.wrongRepo();
+    if (wrong) return wrong;
     try {
       await this.git("pull", "--ff-only", "--quiet");
       return null;
@@ -45,7 +62,7 @@ export class GitSync {
   }
 
   async commitAndPush(file, message) {
-    if (!this.enabled) return null;
+    if (!this.enabled || (await this.wrongRepo())) return null; // the pull before it gave the warning
     try {
       await this.git("add", "--", file);
       await this.git("commit", "--quiet", "-m", message, "--", file);

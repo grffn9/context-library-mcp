@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyUpdate, ContextStore, validateName, splitFrontmatter } from "../src/contexts.js";
@@ -63,6 +63,52 @@ test("headings inside code fences are not treated as sections", () => {
   const doc = "# X\n\n## Notes\n\n```md\n## Log\n```\n";
   const out = applyUpdate(doc, { log: "hi", date: "2026-12-05" });
   assert.match(out, /```md\n## Log\n```\n\n## Log\n\n- 2026-12-05: hi\n$/);
+});
+
+const SECTIONS = "# T\n\n## A\n\nold a\n\n## B\n\nkeep b\n\n## Log\n\n- 2026-01-01: Started.\n";
+const setA = (doc, text) => applyUpdate(doc, { sections: { A: text }, date: "2026-12-05" });
+
+test("an unclosed code fence never makes an update delete later sections", () => {
+  const closed = setA(SECTIONS, "```sh\nnpm i"); // the fence is closed when it's saved
+  assert.match(closed, /## A\n\n```sh\nnpm i\n```\n\n## B/);
+  const byHand = SECTIONS.replace("old a", "```sh\nnpm i"); // as a person might leave it
+  for (const doc of [closed, byHand]) {
+    const out = setA(doc, "fixed");
+    assert.match(out, /## A\n\nfixed\n\n## B\n\nkeep b\n\n## Log\n\n- 2026-01-01: Started\.\n$/);
+  }
+});
+
+test("fences close only on a matching marker", () => {
+  for (const block of ["~~~\n```\n~~~", "````md\n```\n## B\n````", "``` not a fence ``` here"]) {
+    const out = setA(SECTIONS.replace("old a", block), "new a");
+    assert.match(out, /## A\n\nnew a\n\n## B\n\nkeep b\n\n## Log\n\n- 2026-01-01/);
+  }
+});
+
+test("a section ends at a level-1 or indented heading", () => {
+  for (const next of ["# Appendix", " ## Indented"]) {
+    const out = setA(`# T\n\n## A\n\nold\n\n${next}\n\nkeep me\n`, "new");
+    assert.ok(out.includes(`## A\n\nnew\n\n${next}\n\nkeep me\n`));
+  }
+});
+
+test("headings that end in # or are passed with ## match their section", () => {
+  const once = applyUpdate("# T\n", { sections: { "Learn C#": "one" } });
+  const twice = applyUpdate(once, { sections: { "## Learn C#": "two" } });
+  assert.equal(twice.match(/^## /gm).length, 1);
+  assert.match(twice, /## Learn C#\n\ntwo/);
+});
+
+test("sections that would break the file are refused", () => {
+  assert.throws(() => setA(SECTIONS, "intro\n\n## Sub\n\ndetail"), /contains the heading "Sub"/);
+  assert.throws(() => setA(SECTIONS, { text: "x" }), /must be text/);
+  assert.throws(() => applyUpdate(SECTIONS, { sections: '{"A":"n"}' }), /must be an object/);
+  assert.match(setA(SECTIONS, "### Sub\n\n```md\n## Example\n```"), /## Example/);
+});
+
+test("text between two --- rules at the top is kept", () => {
+  const out = applyUpdate("---\n\nintro text\n\n---\n\n## Log\n", { log: "hi", date: "2026-12-05" });
+  assert.match(out, /^---\nupdated: 2026-12-05\n---\n\n---\n\nintro text\n\n---\n/);
 });
 
 test("store creates from the template, lists, reads, and skips non-context files", async () => {
@@ -167,6 +213,39 @@ test("a linked folder can't be used to read or write outside the contexts folder
       assert.equal(await readFile(path.join(outside, "secret.md"), "utf8"), "# Secret\n");
     }),
   ));
+
+test("a linked file can't be used to read outside the contexts folder", (t) =>
+  withStore(async (store, dir) => {
+    await writeFile(path.join(dir, "_outside.txt"), "secret");
+    try {
+      await symlink(path.join(dir, "_outside.txt"), path.join(dir, "leak.md"), "file");
+    } catch (err) {
+      if (err.code !== "EPERM") throw err;
+      return t.skip("this Windows account can't make file links");
+    }
+    await assert.rejects(store.read("leak"), /its file is a link/);
+    await assert.rejects(store.update("leak", { log: "x" }), /its file is a link/);
+  }));
+
+test("simultaneous updates are all saved", () =>
+  withStore(async (store, dir) => {
+    await store.update("acme", { create: true });
+    const stores = [store, new ContextStore(dir)]; // as if two tools each ran a server
+    await Promise.all(Array.from({ length: 20 }, (_, i) => stores[i % 2].update("acme", { log: `n${i}.` })));
+    const text = await store.read("acme");
+    for (let i = 0; i < 20; i++) assert.ok(text.includes(`: n${i}.\n`), `entry ${i} was lost`);
+    assert.deepEqual(await readdir(dir), ["acme.md"]); // no lock or temp file left
+  }));
+
+test("a lock left by a crash is cleared", () =>
+  withStore(async (store, dir) => {
+    const lock = path.join(dir, ".update.lock");
+    await writeFile(lock, "");
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lock, old, old);
+    await store.update("acme", { create: true });
+    assert.deepEqual(await readdir(dir), ["acme.md"]);
+  }));
 
 test("a sub-context asked for without its parent's name gets its full name suggested", () =>
   withStore(async (store) => {

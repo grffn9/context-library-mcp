@@ -24,7 +24,7 @@ const CONTEXTS_DIR = path.resolve(process.env.CONTEXTS_DIR || path.join(here, "c
 const GIT_SYNC = /^(1|true|yes|on)$/i.test(process.env.CONTEXT_GIT_SYNC ?? "");
 
 const store = new ContextStore(CONTEXTS_DIR);
-const sync = new GitSync(CONTEXTS_DIR, { enabled: GIT_SYNC });
+const sync = new GitSync(CONTEXTS_DIR, { enabled: GIT_SYNC, codeRepo: here });
 const log = (...args) => console.error("[context-library]", ...args); // stdout is the MCP channel
 const URI_PREFIX = "context://";
 
@@ -78,7 +78,7 @@ const TOOLS = [
           additionalProperties: { type: "string" },
           description:
             'Sections to replace, keyed by their heading without "## ", such as {"Current state": "..."}. ' +
-            "Each value becomes that section's whole body. A heading that doesn't exist yet is added " +
+            "Each value becomes that section's whole body, so it can't contain # or ## headings. A heading that doesn't exist yet is added " +
             'before the Log. Passing "Log" rewrites the log, for condensing a long one.',
         },
         log: { type: "string", description: "One line to append to the Log, dated today." },
@@ -190,6 +190,8 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
   const { uri } = req.params;
   if (!uri.startsWith(URI_PREFIX)) throw new McpError(ErrorCode.InvalidParams, `Unknown resource: ${uri}`);
   try {
+    const warning = await sync.pull();
+    if (warning) log(warning); // a resource has nowhere to show it
     const text = await loadContext(uri.slice(URI_PREFIX.length));
     return { contents: [{ uri, mimeType: "text/markdown", text }] };
   } catch (err) {
