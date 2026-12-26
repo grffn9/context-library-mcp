@@ -97,7 +97,7 @@ Don't put secrets, passwords or API keys in contexts: every AI tool you connect 
 
 ## Context files
 
-Each context is `<CONTEXTS_DIR>/<name>.md`, where the name is lowercase kebab-case (`job-search`, `cs-4804`). Files and folders whose names don't fit, such as `_template.md` or `README.md`, are ignored.
+Each context is `<CONTEXTS_DIR>/<name>.md`, where the name is lowercase kebab-case (`job-search`, `cs-4804`). Files and folders whose names don't fit, such as `_template.md` or `README.md`, are ignored. A file that differs only in case, such as `Job-Search.md`, has to be renamed before `job-search` can be used.
 
 ```markdown
 ---
@@ -124,7 +124,7 @@ updated: 2026-12-08
 - 2026-11-20: Context created.
 ```
 
-New contexts start from a built-in template with those sections. To use your own, add `<CONTEXTS_DIR>/_template.md`. Edit the files by hand whenever you like; the server re-reads them on every request.
+New contexts start from a built-in template with those sections. To use your own, add `<CONTEXTS_DIR>/_template.md`, with frontmatter if you like. Edit the files by hand whenever you like; the server re-reads them on every request.
 
 ### Sub-contexts
 
@@ -179,7 +179,8 @@ This server was written with AI coding agents, mainly Claude Code. Changes come 
 Known limits:
 
 - Sections are found by their `## ` headings. The underlined heading style (`---` below the text) isn't recognized, so it counts as part of the section above it.
-- Updates rewrite the frontmatter and use LF line endings, so comments and empty keys in the frontmatter are dropped.
+- Updates save the file with LF line endings and may reformat the frontmatter. Its values are kept as written.
+- An update is refused, with nothing saved, if a code block that is never closed makes it unclear where a section ends, or if the file has unresolved merge conflicts.
 - Sync only fast-forwards. If two machines both commit before pulling, updates are still saved and committed locally, with a warning, until you merge by hand.
 - A context is passed to the model as plain text, so instructions hidden in one would reach every tool that loads it.
 

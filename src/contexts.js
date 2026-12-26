@@ -6,19 +6,20 @@
 // next to acme.md. Nesting is only in the names and folders; files don't list their sub-contexts.
 
 import { randomUUID } from "node:crypto";
-import { open, readdir, readFile, writeFile, mkdir, rename, rm, stat } from "node:fs/promises";
-import { existsSync, lstatSync } from "node:fs";
+import { readdir, readFile, writeFile, mkdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml, parseDocument } from "yaml";
 
 const NAME_PART = /^[a-z0-9]+(?:-[a-z0-9]+)*$/; // one folder or file name within a context's name
-const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const FRONTMATTER = /^---\r?\n(?:([\s\S]*?)\r?\n)??---[ \t]*(?:\r?\n|$)/; // the block may be empty
 const HEADING = /^ {0,3}(#{1,2})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/; // level 1 or 2; "C#" keeps its #
 const FENCE_OPEN = /^\s*(?:(`{3,})[^`]*|(~{3,}).*)$/;
 const FENCE_CLOSE = /^\s*(`{3,}|~{3,})[ \t]*$/;
-const LOCK_WAIT_MS = 10_000;
-const LOCK_STALE_MS = 30_000; // an update takes milliseconds, so an older lock was left by a crash
+const LOCK_WAIT_MS = 45_000; // with git sync, the update ahead may be waiting on the network
+const LOCK_STALE_MS = 30_000; // a running update touches its lock, so an older one was left by a crash
+const LOCK_TOUCH_MS = 5_000;
 
 export const DEFAULT_TEMPLATE = `## Goal
 
@@ -91,19 +92,27 @@ export function titleFromName(name) {
 export function splitFrontmatter(raw) {
   const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw; // drop a byte-order mark
   const m = text.match(FRONTMATTER);
-  if (!m) return { meta: {}, body: text };
-  const meta = parseYaml(m[1]) ?? {};
-  // Text between two "---" rules isn't frontmatter, so it stays in the body.
-  if (typeof meta !== "object" || Array.isArray(meta)) return { meta: {}, body: text };
-  return { meta, body: text.slice(m[0].length) };
+  if (!m) return { meta: {}, block: "", body: text };
+  const block = m[1] ?? "";
+  const meta = parseYaml(block) ?? (block.trim() ? null : {});
+  // Text between two "---" rules isn't frontmatter, so it stays in the body. That includes "#"
+  // lines on their own, which YAML would read as comments.
+  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
+    return { meta: {}, block: "", body: text };
+  }
+  return { meta, block, body: text.slice(m[0].length) };
 }
 
-export function joinFrontmatter(meta, body) {
-  const clean = Object.fromEntries(
-    Object.entries(meta).filter(([, v]) => v !== undefined && v !== null && v !== ""),
-  );
-  const head = Object.keys(clean).length ? `---\n${stringifyYaml(clean).trimEnd()}\n---\n\n` : "";
-  return `${head}${body.trim()}\n`;
+// Sets keys in a frontmatter block. The failsafe schema reads every value as plain text, so values
+// that aren't being set are written back as they were: 1.10 doesn't become 1.1, or 007 become 7.
+function setFrontmatter(block, values) {
+  const doc = parseDocument(block, { schema: "failsafe" });
+  for (const [key, value] of Object.entries(values)) doc.set(key, value);
+  return doc.toString({ lineWidth: 0 }).trimEnd();
+}
+
+export function joinFrontmatter(block, body) {
+  return `${block.trim() ? `---\n${block}\n---\n\n` : ""}${body.trim()}\n`;
 }
 
 // The line that closes a code fence opened on line `start`, or -1 if nothing does.
@@ -120,30 +129,49 @@ function fenceEnd(lines, start, mark) {
 // before it look longer, and replacing that section would delete the ones after it.
 function scan(lines) {
   const headings = [];
+  const fences = [];
   let unclosed = null;
   for (let i = 0; i < lines.length; i++) {
     const open = lines[i].match(FENCE_OPEN);
     const mark = open && (open[1] ?? open[2]);
     const end = mark ? fenceEnd(lines, i, mark) : -1;
     if (end !== -1) {
+      fences.push({ start: i, end, mark });
       i = end;
       continue;
     }
-    if (mark) unclosed ??= mark;
+    if (mark) unclosed ??= { mark, start: i };
     const m = lines[i].match(HEADING);
     if (m) headings.push({ level: m[1].length, heading: m[2].trim(), start: i });
   }
-  return { headings, unclosed };
+  return { headings, fences, unclosed };
 }
 
 // Level-2 sections, each with the line range it covers: up to the next level-1 or level-2 heading.
 function parseSections(body) {
   const lines = body.split(/\r?\n/);
-  const { headings } = scan(lines);
+  const { headings, fences, unclosed } = scan(lines);
   const sections = headings
     .map((h, i) => ({ ...h, end: headings[i + 1]?.start ?? lines.length }))
     .filter((h) => h.level === 2);
-  return { lines, sections };
+  return { lines, sections, headings, fences, unclosed };
+}
+
+// A heading that a code block in this section probably hides by mistake: the block's own closing
+// fence is missing, so it runs on to a fence in a later section. The signs are a hidden heading
+// followed by another opening fence, or by a fence that is left over with nothing to close it.
+function hiddenHeading({ lines, fences, unclosed }, section) {
+  for (const { start, end, mark } of fences) {
+    if (start < section.start || start >= section.end) continue;
+    const at = lines.findIndex((line, i) => i > start && i < end && HEADING.test(line));
+    if (at === -1) continue;
+    const reopened = lines.slice(at + 1, end).some((line) => {
+      const open = line.match(FENCE_OPEN);
+      return open && !FENCE_CLOSE.test(line) && (open[1] ?? open[2]).startsWith(mark);
+    });
+    if (reopened || unclosed?.start > end) return lines[at].match(HEADING)[2].trim();
+  }
+  return null;
 }
 
 // A section's new text, checked so that saving it can't change where other sections start or end.
@@ -159,7 +187,7 @@ function sectionLines(name, content) {
         'separately, without its heading line, and use "### " for headings inside a section.',
     );
   }
-  return unclosed ? [...lines, unclosed] : lines;
+  return unclosed ? [...lines, unclosed.mark] : lines;
 }
 
 const findSection = (sections, heading) =>
@@ -168,21 +196,44 @@ const findSection = (sections, heading) =>
 // Replace a section's body, or add the section before the Log (or at the end).
 export function setSection(body, heading, content) {
   const name = String(heading)
-    .replace(/^\s*##[ \t]+/, "")
+    .trim()
+    .replace(/^##[ \t]+/, "")
+    .replace(/[ \t]+#+$/, "") // read back, "Notes ##" is "Notes"
     .trim();
   if (!name) throw new Error("Section headings can't be empty.");
-  const { lines, sections } = parseSections(body);
+  if (/[\r\n]/.test(name)) throw new Error("Section headings must be one line.");
+  const parsed = parseSections(body);
+  const { lines, sections, headings } = parsed;
   const found = findSection(sections, name);
   const text = sectionLines(name, content);
   const block = [`## ${found ? found.heading : name}`, "", ...(text.length ? [...text, ""] : [])];
+  const expected = headings.map((h) => `${h.level} ${h.heading}`);
+  const holder = parsed.unclosed && sections.findLast((s) => s.start < parsed.unclosed.start);
   if (found) {
+    const hidden = hiddenHeading(parsed, found);
+    if (hidden) {
+      throw new Error(
+        `Section "${found.heading}" has a code block that is never closed, so replacing it would also ` +
+          `delete "${hidden}". Close the code block in the file, then try again. Nothing was saved.`,
+      );
+    }
     lines.splice(found.start, found.end - found.start, ...block);
   } else {
     const log = findSection(sections, "log");
+    expected.splice(log ? headings.findIndex((h) => h.start === log.start) : expected.length, 0, `2 ${name}`);
     if (log) lines.splice(log.start, 0, ...block);
     else lines.push("", ...block);
   }
-  return lines.join("\n");
+  const result = lines.join("\n");
+  // A fence in the new text can pair with an unclosed one elsewhere and hide the headings between them.
+  const after = scan(result.split("\n")).headings.map((h) => `${h.level} ${h.heading}`);
+  if (after.join("\n") !== expected.join("\n")) {
+    throw new Error(
+      `Can't save section "${name}": a code block${holder ? ` in "${holder.heading}"` : ""} is never closed, ` +
+        "and this text would make it hide other sections. Fix that one first. Nothing was saved.",
+    );
+  }
+  return result;
 }
 
 // Append "- <date>: <entry>" to the Log section, creating it if needed.
@@ -206,13 +257,36 @@ export function applyUpdate(raw, { sections = {}, log, description, date = today
   if (!sections || typeof sections !== "object" || Array.isArray(sections)) {
     throw new Error('sections must be an object such as {"Current state": "..."}.');
   }
-  const { meta, body: original } = splitFrontmatter(raw);
-  let body = original;
+  const { block, body: original } = splitFrontmatter(raw);
+  let body = original.replace(/\r\n/g, "\n");
   for (const [heading, content] of Object.entries(sections)) body = setSection(body, heading, content);
   if (log) body = appendLog(body, log, date);
-  if (description && String(description).trim()) meta.description = String(description).trim();
-  meta.updated = date;
-  return joinFrontmatter(meta, body);
+  const values = {};
+  if (description && String(description).trim()) values.description = String(description).trim();
+  values.updated = date;
+  return joinFrontmatter(setFrontmatter(block, values), body);
+}
+
+const isStale = async (lock) => {
+  const held = await stat(lock).catch(() => null);
+  return Boolean(held) && Date.now() - held.mtimeMs > LOCK_STALE_MS;
+};
+
+// Remove a crashed update's lock. Only one waiter may do it, and it looks again first: otherwise a
+// second waiter could delete the new lock that the first one has just taken.
+async function clearStale(lock) {
+  const guard = `${lock}.clearing`;
+  try {
+    await writeFile(guard, "", { flag: "wx" });
+  } catch {
+    if (await isStale(guard)) await rm(guard, { force: true });
+    return;
+  }
+  try {
+    if (await isStale(lock)) await rm(lock, { force: true, maxRetries: 5 });
+  } finally {
+    await rm(guard, { force: true, maxRetries: 5 });
+  }
 }
 
 export class ContextStore {
@@ -235,6 +309,22 @@ export class ContextStore {
       throw new Error(`Can't use context "${name}": its file is a link.`);
     }
     return file;
+  }
+
+  // Whether a context's file exists. Windows and macOS find Job-Search.md when asked for
+  // job-search.md, but list() skips it and Linux wouldn't find it, so that is an error everywhere.
+  exists(name) {
+    const file = this.file(name);
+    if (!existsSync(file)) return false;
+    const wanted = `${validateName(name)}.md`;
+    const actual = path
+      .relative(realpathSync.native(this.dir), realpathSync.native(file))
+      .split(path.sep)
+      .join("/");
+    if (actual !== wanted && actual.toLowerCase() === wanted) {
+      throw new Error(`Can't use context "${name}": its file is ${actual}. Rename it to ${wanted} first.`);
+    }
+    return true;
   }
 
   // Names of every context in a folder and its subfolders. Files and folders whose name
@@ -284,9 +374,8 @@ export class ContextStore {
   }
 
   async read(name) {
-    const file = this.file(name);
-    if (!existsSync(file)) throw await this.notFound(name, "Call list_contexts to see the names.");
-    return readFile(file, "utf8");
+    if (!this.exists(name)) throw await this.notFound(name, "Call list_contexts to see the names.");
+    return readFile(this.file(name), "utf8");
   }
 
   async template() {
@@ -295,51 +384,67 @@ export class ContextStore {
   }
 
   // Run fn while no other update is running, in this process or in another tool's server.
-  async withLock(fn) {
+  async withLock(fn, { waitMs = LOCK_WAIT_MS } = {}) {
     const lock = path.join(this.dir, ".update.lock");
+    const owner = randomUUID();
     await mkdir(this.dir, { recursive: true });
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    const deadline = Date.now() + waitMs;
     for (;;) {
       try {
-        await (await open(lock, "wx")).close();
+        await writeFile(lock, owner, { flag: "wx" });
         break;
       } catch (err) {
         // Windows reports EPERM or EBUSY while another process is deleting the lock.
         if (!["EEXIST", "EPERM", "EBUSY"].includes(err.code)) throw err;
-        const held = await stat(lock).catch(() => null);
-        if (held && Date.now() - held.mtimeMs > LOCK_STALE_MS) await rm(lock, { force: true });
+        if (await isStale(lock)) await clearStale(lock);
         else if (Date.now() > deadline) {
           throw new Error(`Another update is still running (${lock}). Nothing was saved; try again.`, {
             cause: err,
           });
-        } else await sleep(10 + Math.random() * 20);
+        }
+        await sleep(10 + Math.random() * 20);
       }
     }
+    const touch = setInterval(() => {
+      const now = new Date();
+      utimes(lock, now, now).catch(() => {});
+    }, LOCK_TOUCH_MS);
+    touch.unref();
     try {
       return await fn();
     } finally {
-      await rm(lock, { force: true, maxRetries: 5 });
+      clearInterval(touch);
+      // If this process was suspended for long enough, the lock may be someone else's by now.
+      const current = await readFile(lock, "utf8").catch(() => null);
+      if (current === owner) await rm(lock, { force: true, maxRetries: 5 });
     }
   }
 
   async update(name, options = {}) {
-    if (!options.create && !existsSync(this.file(name))) {
-      throw await this.notFound(name, "Pass create: true to start one.");
-    }
+    await this.checkBeforeLock(name, options);
     return this.withLock(() => this.updateLocked(name, options));
   }
 
+  // Taking the lock makes the contexts folder, so a mistyped name mustn't get that far.
+  async checkBeforeLock(name, { create = false } = {}) {
+    validateName(name);
+    if (!create && !existsSync(this.dir)) throw await this.notFound(name, "Pass create: true to start one.");
+  }
+
+  // The update itself, for a caller that already holds the lock.
   async updateLocked(name, { create = false, title, ...changes }) {
     const file = this.file(name);
-    const exists = existsSync(file);
+    const exists = this.exists(name);
     let raw;
     if (exists) raw = await readFile(file, "utf8");
     else if (create) {
       const parent = parentName(validateName(name));
-      if (parent && !existsSync(this.file(parent))) {
+      if (parent && !this.exists(parent)) {
         throw new Error(`No context named "${parent}" to put "${name}" under. Create "${parent}" first.`);
       }
-      raw = `# ${String(title ?? "").trim() || titleFromName(validateName(name))}\n\n${await this.template()}`;
+      const { block, body } = splitFrontmatter(await this.template());
+      const heading = String(title ?? "").trim() || titleFromName(validateName(name));
+      raw = joinFrontmatter(block, `# ${heading}\n\n${body.trimStart()}`);
     } else throw await this.notFound(name, "Pass create: true to start one.");
 
     const next = applyUpdate(raw, changes);

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, utimes } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { applyUpdate, ContextStore, validateName, splitFrontmatter } from "../src/contexts.js";
@@ -254,4 +255,123 @@ test("a sub-context asked for without its parent's name gets its full name sugge
     const suggestion = /No context named "big-client"\. Did you mean acme\/big-client\?/;
     await assert.rejects(store.read("big-client"), suggestion);
     await assert.rejects(store.update("big-client", { log: "x" }), suggestion);
+  }));
+
+test("a code block that is never closed can't make an update delete another section", () => {
+  const open = "# T\n\n## A\n\n```\ncode\n\n## B\n\nold\n\n## Log\n";
+  const js = "KEEP\n\n```js\nx\n```";
+  const set = (doc, sections) => applyUpdate(doc, { sections, date: "2026-12-05" });
+
+  // Saving a code block after the open one would pair the two and hide "## B".
+  assert.throws(() => set(open, { B: js }), /Can't save section "B": a code block in "A" is never closed/);
+  assert.throws(() => set(open, { B: js, A: "new" }), /Nothing was saved/);
+  // Closing it first works.
+  const fixed = set(open, { A: "```\ncode\n```" });
+  assert.match(
+    set(set(fixed, { B: js }), { A: "new" }),
+    /## A\n\nnew\n\n## B\n\nKEEP\n\n```js\nx\n```\n\n## Log/,
+  );
+
+  // Already like that on disk, with and without a language on B's block.
+  for (const block of [js, "KEEP\n\n```\nx\n```"]) {
+    assert.throws(() => set(open.replace("old", block), { A: "new" }), /would also delete "B"/);
+  }
+  // A code block that shows a heading on purpose can still be replaced.
+  const example = "# T\n\n## A\n\n```md\n## Example\n```\n\n## B\n\n```js\nx\n```\n";
+  assert.match(set(example, { A: "new" }), /## A\n\nnew\n\n## B\n\n```js\nx\n```\n$/);
+});
+
+test("section names with a line break are refused, and closing #s don't make a second section", () => {
+  assert.throws(() => applyUpdate(SECTIONS, { sections: { "New\n## A": "x" } }), /must be one line/);
+  const once = applyUpdate("# T\n", { sections: { "Notes #": "one" } });
+  const twice = applyUpdate(once, { sections: { "Notes #": "two" } });
+  assert.deepEqual(twice.match(/^## .*/gm), ["## Notes"]);
+});
+
+test("headings between --- rules at the top are kept", () => {
+  for (const top of ["---\n---\n\n# T\n\n---", "---\n# Plan\n## Key facts\n---"]) {
+    const out = applyUpdate(`${top}\n\n## Goal\n\ng\n`, { log: "hi", date: "2026-12-05" });
+    for (const heading of top.match(/^#+ .*/gm))
+      assert.ok(out.includes(`\n${heading}\n`), `${heading} was lost`);
+  }
+});
+
+test("other frontmatter is kept as written", () => {
+  const extra = "# mine\nversion: 1.10\nid: 007\nhex: 0x1F\ndone: true\nempty:\ntags: [a, b]\n";
+  const out = applyUpdate(`---\n${extra}updated: 2026-01-01\n---\n\n# T\n`, { date: "2026-12-05" });
+  for (const line of extra
+    .trim()
+    .split("\n")
+    .filter((l) => !l.startsWith("tags"))) {
+    assert.ok(out.includes(`${line}\n`), `${line} changed:\n${out}`);
+  }
+  assert.deepEqual(splitFrontmatter(out).meta.tags, ["a", "b"]);
+  assert.match(out, /updated: 2026-12-05\n/);
+});
+
+test("a description that needs quoting reads back the same", () => {
+  for (const description of ["Review: code #1", "- a", "\"q\" and 's'", "x ".repeat(80).trim()]) {
+    assert.equal(splitFrontmatter(applyUpdate(DOC, { description })).meta.description, description);
+  }
+});
+
+test("a custom template can have a byte-order mark and frontmatter", () =>
+  withStore(async (store, dir) => {
+    await writeFile(
+      path.join(dir, "_template.md"),
+      "\ufeff---\nkind: area\ndescription: tpl\n---\n\n## Goal\n\nph\n",
+    );
+    const made = await store.update("acme", {
+      create: true,
+      description: "mine",
+      sections: { Goal: "real" },
+    });
+    assert.match(
+      made.text,
+      /^---\nkind: area\ndescription: mine\nupdated: .*\n---\n\n# Acme\n\n## Goal\n\nreal\n$/,
+    );
+    await writeFile(path.join(dir, "_template.md"), "\ufeff## Goal\n\nph\n");
+    const { text } = await store.update("other", { create: true, sections: { Goal: "real" } });
+    assert.match(text, /# Other\n\n## Goal\n\nreal\n$/);
+  }));
+
+test("a file whose name differs only in case is reported, not used", () =>
+  withStore(async (store, dir) => {
+    await writeFile(path.join(dir, "Acme.md"), "# Mine\n");
+    const wrong = existsSync(path.join(dir, "acme.md")) // Windows and macOS
+      ? /its file is Acme\.md\. Rename it to acme\.md first/
+      : /No context named "acme"/;
+    await assert.rejects(store.read("acme"), wrong);
+    await assert.rejects(store.update("acme", { log: "x" }), wrong);
+    assert.deepEqual(await readdir(dir), ["Acme.md"]);
+  }));
+
+test("two updates waiting on a crashed lock both save", () =>
+  withStore(async (store, dir) => {
+    await store.update("acme", { create: true });
+    for (let round = 0; round < 5; round++) {
+      const lock = path.join(dir, ".update.lock");
+      await writeFile(lock, "crashed");
+      const old = new Date(Date.now() - 60_000);
+      await utimes(lock, old, old);
+      const stores = Array.from({ length: 4 }, () => new ContextStore(dir));
+      await Promise.all(stores.map((s, i) => s.update("acme", { log: `r${round}n${i}.` })));
+      const text = await store.read("acme");
+      for (let i = 0; i < 4; i++) assert.ok(text.includes(`r${round}n${i}.`), `r${round}n${i} was lost`);
+    }
+    assert.deepEqual(await readdir(dir), ["acme.md"]);
+  }));
+
+test("an update never removes a lock that has become someone else's", () =>
+  withStore(async (store, dir) => {
+    const lock = path.join(dir, ".update.lock");
+    await store.withLock(() => writeFile(lock, "another owner"));
+    assert.equal(await readFile(lock, "utf8"), "another owner");
+  }));
+
+test("a mistyped name doesn't make the contexts folder", () =>
+  withStore(async (_, dir) => {
+    const missing = path.join(dir, "none");
+    await assert.rejects(new ContextStore(missing).update("x", { log: "y" }), /Pass create: true/);
+    assert.equal(existsSync(missing), false);
   }));

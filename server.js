@@ -18,6 +18,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { ContextStore, parentName } from "./src/contexts.js";
 import { GitSync } from "./src/git.js";
+import { updateContext } from "./src/update.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CONTEXTS_DIR = path.resolve(process.env.CONTEXTS_DIR || path.join(here, "contexts"));
@@ -25,6 +26,7 @@ const GIT_SYNC = /^(1|true|yes|on)$/i.test(process.env.CONTEXT_GIT_SYNC ?? "");
 
 const store = new ContextStore(CONTEXTS_DIR);
 const sync = new GitSync(CONTEXTS_DIR, { enabled: GIT_SYNC, codeRepo: here });
+const pull = () => sync.pullForRead((fn) => store.withLock(fn, { waitMs: 10_000 }));
 const log = (...args) => console.error("[context-library]", ...args); // stdout is the MCP channel
 const URI_PREFIX = "context://";
 
@@ -123,7 +125,7 @@ const withWarning = (text, warning) => (warning ? `${text}\n\nWarning: ${warning
 
 async function callTool(name, args = {}) {
   if (name === "list_contexts") {
-    const warning = await sync.pull();
+    const warning = await pull();
     const items = await store.list();
     const lines = items.map((c) => "  ".repeat(c.name.split("/").length - 1) + contextLine(c));
     const empty = existsSync(CONTEXTS_DIR)
@@ -136,25 +138,17 @@ async function callTool(name, args = {}) {
     );
   }
   if (name === "get_context") {
-    const warning = await sync.pull();
+    const warning = await pull();
     return withWarning(await loadContext(args.name), warning);
   }
   if (name === "update_context") {
-    const pullWarning = await sync.pull({ force: true });
-    const {
-      name: saved,
-      file,
-      created,
-      text,
-    } = await store.update(args.name, {
+    const { file, created, text, warning } = await updateContext(store, sync, args.name, {
       sections: args.sections ?? {},
       log: args.log,
       description: args.description,
       create: Boolean(args.create),
       title: args.title,
     });
-    const pushWarning = await sync.commitAndPush(file, `${created ? "Add" : "Update"} ${saved} context`);
-    const warning = [pullWarning, pushWarning].filter(Boolean).join("; ");
     return withWarning(`${created ? "Created" : "Updated"} ${file}\n\n${text}`, warning);
   }
   throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
@@ -190,7 +184,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
   const { uri } = req.params;
   if (!uri.startsWith(URI_PREFIX)) throw new McpError(ErrorCode.InvalidParams, `Unknown resource: ${uri}`);
   try {
-    const warning = await sync.pull();
+    const warning = await pull();
     if (warning) log(warning); // a resource has nowhere to show it
     const text = await loadContext(uri.slice(URI_PREFIX.length));
     return { contents: [{ uri, mimeType: "text/markdown", text }] };
